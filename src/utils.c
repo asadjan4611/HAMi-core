@@ -453,7 +453,12 @@ int parse_cuda_visible_env() {
     }
 
     int from_uuid = 0;
-    if (visible_devices_have_gpu_uuid()) {
+    /* Unset, CUDA lists the GPUs fastest first unless CUDA_DEVICE_ORDER is
+     * PCI_BUS_ID, while NVML lists them in PCI order: with two GPU models
+     * CUDA device 0 can be NVML device 1, so match them by UUID too. If the
+     * lookup fails the map stays identity, as before. */
+    int unset = s == NULL || s[0] == '\0';
+    if (unset || visible_devices_have_gpu_uuid()) {
         /* The numbering of a process never changes, so keep a map that is
          * already built rather than risk losing it to a failed lookup. */
         if (__atomic_load_n(&g_map_from_uuid, __ATOMIC_ACQUIRE)) {
@@ -461,7 +466,7 @@ int parse_cuda_visible_env() {
         }
         /* Try twice: the map is not built again once memory can be charged. */
         from_uuid = map_devices_by_uuid(map) == 0 || map_devices_by_uuid(map) == 0;
-        if (!from_uuid) {
+        if (!from_uuid && !unset) {
             LOG_WARN("Cannot find the GPUs CUDA_VISIBLE_DEVICES names by UUID");
         }
     }

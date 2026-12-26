@@ -189,6 +189,24 @@ static void check_selector(const void *arg) {
     }
 }
 
+/* CUDA_VISIBLE_DEVICES unset: CUDA orders the GPUs fastest first, NVML by
+ * PCI bus, so with two GPU models CUDA 0 can be NVML 1. The map must follow
+ * the UUID CUDA reports, and stay identity when NVML cannot be asked. */
+static void check_unset(const void *arg) {
+    const selector_t *c = arg;
+    char msg[200];
+
+    select_devices("", c->count, c->first);
+    unsetenv("CUDA_VISIBLE_DEVICES");
+    start_libraries(c->nvml_first);
+    for (int i = 0; i < c->count; i++) {
+        snprintf(msg, sizeof(msg), "unset, %s first: CUDA %d -> NVML %d, got %u",
+                 c->nvml_first ? "NVML" : "CUDA", i, visible_nvml[i],
+                 cuda_to_nvml_map(i));
+        check((int)cuda_to_nvml_map(i) == visible_nvml[i], msg);
+    }
+}
+
 typedef struct {
     selector_t worker[2];
     int gpu;   /* the NVML index both workers allocate on */
@@ -286,6 +304,34 @@ int main(int argc, char **argv) {
                 run_in_child(check_selector, &c);
             }
         }
+        goto done;
+    }
+    if (strcmp(mode, "unset_visible_devices") == 0) {
+        static const selector_t cases[] = {
+            {NULL, 2, 1, 0},   /* the fast GPU 1 is CUDA 0 */
+            {NULL, 2, 0, 0},   /* CUDA and NVML agree */
+            {NULL, 1, 1, 0},   /* one GPU, NVML 1 */
+        };
+        setenv("NVML_FIXTURE_INIT_OK", "1", 1);
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            for (int nvml_first = 0; nvml_first < 2; nvml_first++) {
+                selector_t c = cases[i];
+                c.nvml_first = nvml_first;
+                run_in_child(check_unset, &c);
+            }
+        }
+        goto done;
+    }
+    if (strcmp(mode, "unset_visible_devices_nvml_down") == 0) {
+        /* NVML never starts: the map stays identity, with no crash. */
+        unsetenv("NVML_FIXTURE_INIT_OK");
+        setenv("NVML_FIXTURE_INIT_FAILS_FIRST", "1000", 1);
+        select_devices("", 2, 1);
+        unsetenv("CUDA_VISIBLE_DEVICES");
+        ensure_initialized();
+        map_cuda_visible_devices();
+        check(cuda_to_nvml_map(0) == 0 && cuda_to_nvml_map(1) == 1,
+              "the map is identity while NVML is down");
         goto done;
     }
     if (strcmp(mode, "uuid_shared_gpu") == 0) {
