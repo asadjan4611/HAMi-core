@@ -19,12 +19,17 @@ static int thread_result, thread_starts, thread_detaches;
 static int policy_switch;
 static CUresult attribute_result;
 static unsigned int device_count = 1;
+static unsigned int region_device_count = 1;
 static int missing_dev = -1;  /* the CUDA ordinal cuDeviceGet does not know */
 int get_utilization_switch(void) { return policy_switch; }
 int get_current_device_sm_limit(int dev) { (void)dev; return 50; }
 nvmlReturn_t nvmlInit(void) { return NVML_SUCCESS; }
 nvmlReturn_t nvmlDeviceGetCount(unsigned int *count) {
     *count = device_count;
+    return NVML_SUCCESS;
+}
+nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count) {
+    *count = region_device_count;
     return NVML_SUCCESS;
 }
 CUresult cuDeviceGet(CUdevice *device, int ordinal) {
@@ -91,6 +96,7 @@ int main(void) {
 
     /* Two devices, the second unknown to CUDA at first. */
     device_count = 3;
+    region_device_count = 3;
     missing_dev = 1;
     thread_starts = 0;
     watcher_started = 0;
@@ -112,8 +118,11 @@ int main(void) {
     setspec();  /* as set_host_pid runs it on a CUDA thread */
     check(g_total_cuda_cores[0] == doubled, "setspec leaves a sized device to the running watcher");
     device_count = 1;
+    region_device_count = 2;
     watcher_started = 0;
     init_utilization_watcher();
+    check(cached_device_count == 2, "activity uses the shared region's v2 device count");
+    region_device_count = 1;
     check(cached_util_switch == 1, "enforcement enabled before the first poll");
     policy_switch = 0;
     watcher_started = 0;

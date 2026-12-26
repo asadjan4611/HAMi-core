@@ -42,6 +42,10 @@ int cuda_to_nvml_map_array[CUDA_DEVICE_MAX_COUNT];
 
 /* Limit CUDA launches are charged against, 0 until the device has token capacity. */
 static int cached_sm_limit[CUDA_DEVICE_MAX_COUNT] = {0};
+/* The shared recent_kernel field has no device index. */
+static unsigned int cached_device_count;
+/* Only retry a failed NVML count query once per second across launch threads. */
+static time_t last_device_count_retry = -1;
 /* Limit from the shared region; the Vulkan delay needs no token capacity. */
 static int g_sm_limit[CUDA_DEVICE_MAX_COUNT];
 /* The watcher refreshes the switch. */
@@ -80,6 +84,19 @@ static void retry_host_pid(void) {
   retry();
 }
 
+static void retry_device_count(void) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return;
+  time_t last = __atomic_load_n(&last_device_count_retry, __ATOMIC_ACQUIRE);
+  if (last == now.tv_sec ||
+      !__atomic_compare_exchange_n(&last_device_count_retry, &last, now.tv_sec,
+                                   0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+  unsigned int count = 0;
+  if (nvmlDeviceGetCount_v2(&count) == NVML_SUCCESS) {
+      __atomic_store_n(&cached_device_count, count, __ATOMIC_RELEASE);
+  }
+}
+
 void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
   CUdevice device_id;
   /* An explicit stream can be valid even without a current context. */
@@ -99,6 +116,17 @@ void rate_limiter(int64_t grids, int64_t blocks, CUstream stream) {
   /* Fast exit using cached values — no shared memory access needed */
   int limit = __atomic_load_n(&cached_sm_limit[device_id], __ATOMIC_ACQUIRE);
   if (limit >= 100 || limit == 0) {
+      if (__atomic_load_n(&cached_device_count, __ATOMIC_ACQUIRE) == 0) {
+          retry_device_count();
+      }
+      /* vGPUmonitor attributes recent_kernel to every device in the region.
+       * Publish only when that attribution is unambiguous. */
+      if (__atomic_load_n(&cached_device_count, __ATOMIC_ACQUIRE) == 1) {
+          for (;;) {
+              int rk = get_recent_kernel();
+              if (rk < 0 || rk == 2 || cas_recent_kernel(rk, 2)) break;
+          }
+      }
       return;
   }
 
@@ -581,6 +609,12 @@ void init_utilization_watcher() {
         LOG_WARN("nvmlDeviceGetCount failed");
         watcher_start_failed();
         return;
+    }
+    /* The shared region uses the v2 index space; the v1 count can omit a
+     * device and would make multi-device activity look like one device. */
+    unsigned int region_device_count = 0;
+    if (nvmlDeviceGetCount_v2(&region_device_count) == NVML_SUCCESS) {
+        __atomic_store_n(&cached_device_count, region_device_count, __ATOMIC_RELEASE);
     }
 
     setspec();
